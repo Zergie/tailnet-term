@@ -13,7 +13,14 @@ use rustls::{ClientConnection, StreamOwned};
 use serde_json::Value;
 use std::{sync::mpsc, thread, time::Instant};
 
-const MAX_FRAME: usize = 64 * 1024;
+/// Largest frame: a received packet carries the 32-byte source key before a payload of up to
+/// DERP's `MaxPacketSize` (64 KiB).
+const MAX_FRAME: usize = 32 + 64 * 1024;
+/// The DERP server sends a keep-alive every 60 s. Twice that without any byte means the
+/// connection died without FIN or RST (NAT reset, sleep, network change).
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const FRAME_PING: u8 = 0x12;
+pub const FRAME_PONG: u8 = 0x13;
 const IDLE_READ_TIMEOUT: Duration = Duration::from_millis(150);
 const TERMINAL_READ_TIMEOUT: Duration = Duration::from_millis(10);
 
@@ -111,6 +118,7 @@ pub fn select(
 pub struct Relay {
     stream: StreamOwned<ClientConnection, TcpStream>,
     pending: Vec<u8>,
+    last_received: Instant,
 }
 
 impl Relay {
@@ -176,6 +184,7 @@ impl Relay {
         let mut relay = Self {
             stream,
             pending: Vec::new(),
+            last_received: Instant::now(),
         };
         write!(
             relay.stream,
@@ -201,28 +210,33 @@ impl Relay {
         Ok((relay, key[8..40].try_into()?))
     }
 
+    /// Returns the next frame, or `None` when none arrived within the read timeout. Fails once
+    /// the relay stayed silent for `SILENCE_TIMEOUT`, so a dead connection is replaced.
     pub fn frame(&mut self) -> Result<Option<Frame>, Box<dyn Error>> {
         loop {
-            if self.pending.len() >= 5 {
-                let len = u32::from_be_bytes(self.pending[1..5].try_into()?) as usize;
-                if len > MAX_FRAME {
-                    return Err("DERP frame too large".into());
-                }
-                if self.pending.len() >= 5 + len {
-                    let frame: Vec<_> = self.pending.drain(..5 + len).collect();
-                    return Ok(Some((frame[0], frame[5..].to_vec())));
-                }
+            if let Some(frame) = take_frame(&mut self.pending)? {
+                return Ok(Some(frame));
             }
             let mut buffer = [0; 4096];
             match self.stream.read(&mut buffer) {
                 Ok(0) => return Err("DERP closed the connection".into()),
-                Ok(count) => self.pending.extend_from_slice(&buffer[..count]),
+                Ok(count) => {
+                    self.last_received = Instant::now();
+                    self.pending.extend_from_slice(&buffer[..count]);
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
                         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                     ) =>
                 {
+                    if self.last_received.elapsed() >= SILENCE_TIMEOUT {
+                        return Err(format!(
+                            "DERP sent nothing for {} s",
+                            SILENCE_TIMEOUT.as_secs()
+                        )
+                        .into());
+                    }
                     return Ok(None);
                 }
                 Err(error) => return Err(error.into()),
@@ -246,6 +260,22 @@ impl Relay {
     }
 }
 
+/// Removes one complete frame from `pending`.
+fn take_frame(pending: &mut Vec<u8>) -> Result<Option<Frame>, Box<dyn Error>> {
+    let Some(&[kind, a, b, c, d]) = pending.get(..5) else {
+        return Ok(None);
+    };
+    let len = u32::from_be_bytes([a, b, c, d]) as usize;
+    if len > MAX_FRAME {
+        return Err("DERP frame too large".into());
+    }
+    if pending.len() < 5 + len {
+        return Ok(None);
+    }
+    let payload = pending.drain(..5 + len).skip(5).collect();
+    Ok(Some((kind, payload)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +293,25 @@ mod tests {
             "3": {"Nodes": [{"HostName": "c.example", "DERPPort": 8443}]},
             "x": {"Nodes": [{"HostName": "invalid-id.example"}]}
         })
+    }
+
+    fn raw_frame(kind: u8, len: usize) -> Vec<u8> {
+        let mut frame = vec![kind];
+        frame.extend_from_slice(&(len as u32).to_be_bytes());
+        frame.resize(5 + len, 7);
+        frame
+    }
+
+    #[test]
+    fn accepts_a_received_packet_with_a_full_size_payload() {
+        // FrameRecvPacket: 32-byte source key plus the largest payload DERP forwards.
+        let mut pending = raw_frame(5, 32 + 64 * 1024);
+        pending.extend_from_slice(&raw_frame(6, 0)[..3]);
+        let (kind, payload) = take_frame(&mut pending).unwrap().unwrap();
+        assert_eq!((kind, payload.len()), (5, 32 + 64 * 1024));
+        assert_eq!(pending.len(), 3);
+        assert!(take_frame(&mut pending).unwrap().is_none());
+        assert!(take_frame(&mut raw_frame(5, MAX_FRAME + 1)[..5].to_vec()).is_err());
     }
 
     #[test]

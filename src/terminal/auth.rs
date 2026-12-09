@@ -20,6 +20,22 @@ pub type Challenge = [u8; 32];
 pub const SIGNATURE_LEN: usize = 64;
 
 pub fn keygen(path: &Path) -> Result<(), Box<dyn Error>> {
+    let public_key = generate(path)?;
+    println!("Client public key: {}", hex(&public_key));
+    Ok(())
+}
+
+/// Returns the public key of the key file at `path` and whether an existing file was
+/// reused; a missing file is generated as `keygen` does. Use `hex` for the 64-char form.
+pub fn load_or_generate(path: &Path) -> Result<(PublicKey, bool), Box<dyn Error>> {
+    if path.exists() {
+        Ok((load_key(path)?.public_key().as_ref().try_into()?, true))
+    } else {
+        Ok((generate(path)?, false))
+    }
+}
+
+fn generate(path: &Path) -> Result<PublicKey, Box<dyn Error>> {
     // The private key is built in buffers this function owns so it can zero them; ring's
     // `generate_pkcs8` returns a `Document` that cannot be wiped.
     let mut seed = [0; 32];
@@ -28,9 +44,7 @@ pub fn keygen(path: &Path) -> Result<(), Box<dyn Error>> {
     wipe(&mut seed);
     let result = write_key(path, &pkcs8);
     wipe(&mut pkcs8);
-    let public_key = result?;
-    println!("Client public key: {}", hex(&public_key));
-    Ok(())
+    result
 }
 
 fn write_key(path: &Path, pkcs8: &[u8]) -> Result<PublicKey, Box<dyn Error>> {
@@ -72,10 +86,14 @@ fn wipe(bytes: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Loads a key file made by `keygen`. Errors name the file.
 pub fn load_key(path: &Path) -> Result<Ed25519KeyPair, Box<dyn Error>> {
-    let protected = fs::read(path)?;
-    let mut plain = dpapi(&protected, false)?;
-    let key = Ed25519KeyPair::from_pkcs8(&plain).map_err(|_| "invalid private key file".into());
+    let name = path.display();
+    let protected =
+        fs::read(path).map_err(|error| format!("cannot read the key file {name}: {error}"))?;
+    let invalid = || format!("{name} is not a key file made with keygen by this Windows user");
+    let mut plain = dpapi(&protected, false).map_err(|_| invalid())?;
+    let key = Ed25519KeyPair::from_pkcs8(&plain).map_err(|_| invalid().into());
     wipe(&mut plain);
     key
 }
@@ -137,7 +155,7 @@ pub fn parse_key(value: &str) -> Result<PublicKey, Box<dyn Error>> {
     Ok(public_key)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut result = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -188,6 +206,19 @@ mod tests {
         assert_eq!(generated.len(), document.len());
         assert_eq!(generated[..16], document[..16]);
         assert_eq!(generated[48..51], document[48..51]);
+    }
+
+    #[test]
+    fn load_or_generate_reuses_an_existing_key() {
+        let path =
+            std::env::temp_dir().join(format!("tailnet-auth-test-{}.key", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let (generated, reused) = load_or_generate(&path).unwrap();
+        assert!(!reused);
+        let (loaded, reused) = load_or_generate(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(reused);
+        assert_eq!(generated, loaded);
     }
 
     #[test]

@@ -12,19 +12,23 @@ use smoltcp::socket::tcp::Socket;
 
 use super::{auth, exec::Exec, pty::Shell};
 
-// Protocol, version 3:
+// Protocol, version 5:
 //   server -> client: MAGIC, 32-byte nonce
 //   client -> server: 64-byte Ed25519 signature over (context, server IP, nonce)
-//   client -> server: one request frame: SHELL (interactive) or EXEC (UTF-8 command)
+//   client -> server: one request frame: SHELL (interactive), PIPED_SHELL (shell without a
+//                     terminal, reading commands from standard input) or EXEC (UTF-8 command)
 //   server -> client: one status byte (ACCEPTED, REJECTED or SERVER_FAILURE)
 // Frames are [kind: u8][length: u16 LE][payload]. After ACCEPTED:
 //   SHELL: client -> server: DATA, RESIZE and HANGUP frames
-//          server -> client: raw terminal output
-//   EXEC:  client -> server: nothing (closing the connection ends the command)
+//          server -> client: STDOUT frames with terminal output, then one EXIT frame (u32 LE)
+//                            with the shell's exit code if the shell ended the session
+//   EXEC and PIPED_SHELL:
+//          client -> server: DATA frames for standard input and a HANGUP frame when that input
+//                            ends (closing the connection ends the command)
 //          server -> client: STDOUT and STDERR frames, then one EXIT frame (u32 LE)
 // Frames are parsed only after the signature has been verified.
 
-pub const MAGIC: &[u8; 8] = b"TNETPTY3";
+pub const MAGIC: &[u8; 8] = b"TNETPTY5";
 pub const REJECTED: u8 = 0;
 pub const ACCEPTED: u8 = 1;
 pub const SERVER_FAILURE: u8 = 2;
@@ -34,13 +38,14 @@ const FRAME_RESIZE: u8 = 1;
 const FRAME_HANGUP: u8 = 2;
 const FRAME_SHELL: u8 = 3;
 const FRAME_EXEC: u8 = 4;
+const FRAME_PIPED_SHELL: u8 = 5;
 const OUTPUT_STDOUT: u8 = 0;
 const OUTPUT_STDERR: u8 = 1;
 const OUTPUT_EXIT: u8 = 2;
 const FRAME_HEADER_LEN: usize = 3;
 pub const MAX_FRAME_PAYLOAD: usize = 4096;
-/// Longest remote command in UTF-8 bytes. Its Base64 form travels in an environment variable,
-/// which stays well below the Windows limit of 32767 characters.
+/// Longest remote command in UTF-8 bytes. Quoted for the command line it stays well below the
+/// Windows limit of 32767 characters.
 pub const MAX_COMMAND_LEN: usize = 8192;
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -53,16 +58,19 @@ const MAX_INBOUND_BUFFER: usize = 2 * (FRAME_HEADER_LEN + MAX_COMMAND_LEN);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Frame {
-    /// Keyboard or piped input for the shell.
+    /// Keyboard or piped input for the shell, or standard input for a command.
     Data(Vec<u8>),
     /// The client's visible console size in character cells.
     Resize { columns: u16, rows: u16 },
-    /// The client's input ended; the session should end now.
+    /// The client's input ended: the shell session ends, a command gets end of input.
     Hangup,
     /// Request: start an interactive shell.
     Shell,
     /// Request: run one command non-interactively and report its exit code.
     Exec(String),
+    /// Request: run the shell without a terminal, reading its commands from standard input, and
+    /// report its exit code, as ssh does when its standard input is not a terminal.
+    PipedShell,
 }
 
 impl Frame {
@@ -76,6 +84,7 @@ impl Frame {
             }
             Self::Hangup => push_header(output, FRAME_HANGUP, 0),
             Self::Shell => push_header(output, FRAME_SHELL, 0),
+            Self::PipedShell => push_header(output, FRAME_PIPED_SHELL, 0),
             Self::Exec(command) => {
                 push_header(output, FRAME_EXEC, command.len());
                 output.extend_from_slice(command.as_bytes());
@@ -84,7 +93,8 @@ impl Frame {
     }
 }
 
-/// What the server sends in exec mode.
+/// What the server sends: terminal output (`Stdout`) in a shell session, and command output and
+/// the exit code in exec mode.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Output {
     Stdout(Vec<u8>),
@@ -170,7 +180,7 @@ impl FrameDecoder {
         let Some((kind, payload)) = take_frame(&mut self.buffer, |kind, length| match kind {
             FRAME_DATA => Some(length <= MAX_FRAME_PAYLOAD),
             FRAME_RESIZE => Some(length == 4),
-            FRAME_HANGUP | FRAME_SHELL => Some(length == 0),
+            FRAME_HANGUP | FRAME_SHELL | FRAME_PIPED_SHELL => Some(length == 0),
             FRAME_EXEC => Some(length <= MAX_COMMAND_LEN),
             _ => None,
         })?
@@ -185,12 +195,13 @@ impl FrameDecoder {
             },
             FRAME_HANGUP => Frame::Hangup,
             FRAME_SHELL => Frame::Shell,
+            FRAME_PIPED_SHELL => Frame::PipedShell,
             _ => Frame::Exec(String::from_utf8(payload).map_err(|_| ProtocolError::BadCommand)?),
         }))
     }
 }
 
-/// Incremental decoder for exec-mode server output; input may be split anywhere.
+/// Incremental decoder for server output; input may be split anywhere.
 #[derive(Default)]
 pub struct OutputDecoder {
     buffer: Vec<u8>,
@@ -252,7 +263,7 @@ pub struct TerminalSession {
     state: State,
     prepared: Option<JoinHandle<Result<Shell, String>>>,
     pending_output: Vec<u8>,
-    pending_input: Option<Vec<u8>>,
+    pending_input: Option<Frame>,
     inbound: FrameDecoder,
 }
 
@@ -508,11 +519,11 @@ impl TerminalSession {
                 }
             }
             loop {
-                if let Some(bytes) = self.pending_input.take() {
-                    match shell.input(bytes) {
+                if let Some(frame) = self.pending_input.take() {
+                    match shell.send(frame) {
                         Ok(None) => {}
-                        Ok(Some(bytes)) => {
-                            self.pending_input = Some(bytes);
+                        Ok(Some(frame)) => {
+                            self.pending_input = Some(frame);
                             break;
                         }
                         Err(error) => {
@@ -524,19 +535,15 @@ impl TerminalSession {
                 match self.inbound.next_frame() {
                     Ok(Some(Frame::Data(bytes))) => {
                         if !bytes.is_empty() {
-                            self.pending_input = Some(bytes);
+                            self.pending_input = Some(Frame::Data(bytes));
                         }
                     }
-                    Ok(Some(Frame::Resize { columns, rows })) => {
-                        if let Err(error) = shell.resize(columns, rows) {
-                            eprintln!("Terminal resize to {columns}x{rows} failed: {error}");
-                        }
-                    }
+                    Ok(Some(frame @ Frame::Resize { .. })) => self.pending_input = Some(frame),
                     Ok(Some(Frame::Hangup)) => {
                         eprintln!("Client input ended");
                         return Some(End::Close);
                     }
-                    Ok(Some(Frame::Shell | Frame::Exec(_))) => {
+                    Ok(Some(Frame::Shell | Frame::PipedShell | Frame::Exec(_))) => {
                         eprintln!(
                             "Terminal protocol error: {}",
                             ProtocolError::UnexpectedFrame
@@ -559,15 +566,19 @@ impl TerminalSession {
         }
         if self.pending_output.is_empty() {
             match shell.output() {
-                Ok(Some(bytes)) => self.pending_output = bytes,
+                Ok(Some(bytes)) => Output::Stdout(bytes).encode(&mut self.pending_output),
                 Ok(None)
                     if exited
                         .is_some_and(|exited| exited.elapsed() >= Duration::from_millis(250)) =>
                 {
-                    return Some(End::Close);
+                    return Some(report_exit(shell, &mut self.pending_output));
                 }
                 Ok(None) => {}
-                Err(TryRecvError::Disconnected) => return Some(End::Close),
+                // All output was read. The session ends once the shell has exited too.
+                Err(TryRecvError::Disconnected) if exited.is_some() => {
+                    return Some(report_exit(shell, &mut self.pending_output));
+                }
+                Err(TryRecvError::Disconnected) => {}
                 Err(TryRecvError::Empty) => unreachable!(),
             }
         }
@@ -592,6 +603,13 @@ impl TerminalSession {
                 }));
                 None
             }
+            Ok(Some(Frame::PipedShell)) => {
+                let program = self.program.clone();
+                self.state = State::AwaitingExec(thread::spawn(move || {
+                    Exec::spawn_shell(&program).map_err(|error| error.to_string())
+                }));
+                None
+            }
             Ok(Some(_)) => {
                 eprintln!(
                     "Terminal protocol error: {}",
@@ -606,18 +624,45 @@ impl TerminalSession {
         }
     }
 
-    /// Relays a command's output and exit code. The client sends nothing in exec mode; anything
-    /// it does send is discarded so the connection keeps its receive window.
+    /// Relays a command's input, output and exit code. A FIN from the client means it was
+    /// stopped; end of the command's input arrives as a HANGUP frame.
     fn poll_exec(&mut self, socket: &mut Socket<'_>) -> Option<End> {
         if !socket.may_send() {
             eprintln!("Client stopped receiving command output");
             return Some(End::Close);
         }
-        while socket.can_recv() {
-            let mut discard = [0; 2048];
-            if let Err(error) = socket.recv_slice(&mut discard) {
-                eprintln!("Terminal receive failed: {error}");
-                return Some(End::Abort);
+        if let Err(end) = self.receive(socket) {
+            return Some(end);
+        }
+        let State::Executing(exec) = &mut self.state else {
+            return None;
+        };
+        loop {
+            if let Some(Frame::Data(bytes)) = self.pending_input.take()
+                && let Some(bytes) = exec.write_stdin(bytes)
+            {
+                self.pending_input = Some(Frame::Data(bytes));
+                break;
+            }
+            match self.inbound.next_frame() {
+                Ok(Some(Frame::Data(bytes))) => {
+                    if !bytes.is_empty() {
+                        self.pending_input = Some(Frame::Data(bytes));
+                    }
+                }
+                Ok(Some(Frame::Hangup)) => exec.close_stdin(),
+                Ok(Some(_)) => {
+                    eprintln!(
+                        "Terminal protocol error: {}",
+                        ProtocolError::UnexpectedFrame
+                    );
+                    return Some(End::Abort);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    eprintln!("Terminal protocol error: {error}");
+                    return Some(End::Abort);
+                }
             }
         }
         if !socket.may_recv() {
@@ -625,9 +670,6 @@ impl TerminalSession {
             eprintln!("Client closed the connection; stopping the command");
             return Some(End::Close);
         }
-        let State::Executing(exec) = &mut self.state else {
-            return None;
-        };
         while self.pending_output.len() < MAX_FRAME_PAYLOAD {
             match exec.poll() {
                 Ok(Some(output)) => {
@@ -697,6 +739,16 @@ impl Drop for TerminalSession {
     }
 }
 
+/// Appends the shell's exit code to `output` and ends the session.
+fn report_exit(shell: &Shell, output: &mut Vec<u8>) -> End {
+    match shell.exit_code() {
+        Ok(Some(code)) => Output::Exit(code).encode(output),
+        Ok(None) => {}
+        Err(error) => eprintln!("PowerShell exit code unavailable: {error}"),
+    }
+    End::Close
+}
+
 fn prepare_shell(program: PathBuf) -> JoinHandle<Result<Shell, String>> {
     thread::spawn(move || Shell::spawn(&program).map_err(|error| error.to_string()))
 }
@@ -728,6 +780,7 @@ mod tests {
             Frame::Hangup,
             Frame::Shell,
             Frame::Exec("Get-Item 'C:\\ä'; exit 3".to_owned()),
+            Frame::PipedShell,
         ];
         let bytes = encoded(&frames);
         let mut decoder = FrameDecoder::default();
@@ -1036,6 +1089,32 @@ mod loopback_tests {
         loopback
             .until(|this| matches!(this.session.state, State::Finished { .. } | State::Waiting));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn forwards_standard_input_to_a_command() {
+        let mut loopback = Loopback::new();
+        assert_eq!(loopback.open(Frame::Exec("findstr .".into())), ACCEPTED);
+        let mut input = Vec::new();
+        for frame in [Frame::Data(b"one\r\ntwo\r\n".to_vec()), Frame::Hangup] {
+            frame.encode(&mut input);
+        }
+        loopback.client_socket().send_slice(&input).unwrap();
+        loopback.until(|this| this.outputs().1.is_some());
+        assert_eq!(loopback.outputs(), (b"one\r\ntwo\r\n".to_vec(), Some(0)));
+    }
+
+    #[test]
+    fn runs_a_shell_on_standard_input() {
+        let mut loopback = Loopback::new();
+        assert_eq!(loopback.open(Frame::PipedShell), ACCEPTED);
+        let mut input = Vec::new();
+        for frame in [Frame::Data(b"'one'\r\nexit 6\r\n".to_vec()), Frame::Hangup] {
+            frame.encode(&mut input);
+        }
+        loopback.client_socket().send_slice(&input).unwrap();
+        loopback.until(|this| this.outputs().1.is_some());
+        assert_eq!(loopback.outputs(), (b"one\r\n".to_vec(), Some(6)));
     }
 
     #[test]

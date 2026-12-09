@@ -610,12 +610,14 @@ fn held_bytes(frame: &Frame) -> usize {
     (frame.flow_len as usize).max(frame.payload.len())
 }
 
-/// Drops a 4-byte length prefix in front of a JSON body, if present.
+/// Drops the 4-byte little-endian length prefix that control puts in front of a map response.
+/// The prefix is recognized by its value, not by the bytes around it: its low byte can be `{`.
 fn strip_length_prefix(body: Vec<u8>) -> Vec<u8> {
-    if body.len() >= 5 && body[0] != b'{' && body[4] == b'{' {
-        body[4..].to_vec()
-    } else {
-        body
+    match body.first_chunk::<4>() {
+        Some(prefix) if u32::from_le_bytes(*prefix) as usize == body.len() - 4 => {
+            body[4..].to_vec()
+        }
+        _ => body,
     }
 }
 
@@ -927,16 +929,40 @@ mod tests {
 
     #[test]
     fn strips_length_prefixes_from_json_bodies() {
-        assert_eq!(strip_length_prefix(b"\x00\x00\x00\x02{}".to_vec()), b"{}");
+        // Control writes the length as a little-endian u32.
+        assert_eq!(strip_length_prefix(b"\x02\x00\x00\x00{}".to_vec()), b"{}");
+        assert_eq!(strip_length_prefix(b"\x00\x00\x00\x00".to_vec()), b"");
         assert_eq!(strip_length_prefix(b"{\"a\":{}}".to_vec()), b"{\"a\":{}}");
         assert_eq!(strip_length_prefix(b"plain text".to_vec()), b"plain text");
         assert_eq!(strip_length_prefix(b"abc".to_vec()), b"abc");
+        // Unprefixed JSON with `{` at index 4 keeps its first bytes.
+        assert_eq!(strip_length_prefix(b"[{},{}]".to_vec()), b"[{},{}]");
 
         let (mut client, _) = connected(&[
             raw(HEADERS, END_HEADERS, 1, &[0x88]),
-            raw(DATA, END_STREAM, 1, b"\x00\x00\x00\x07{\"a\":1}"),
+            raw(DATA, END_STREAM, 1, b"\x07\x00\x00\x00{\"a\":1}"),
         ]);
         assert_eq!(client.post("/", b"").unwrap().1, b"{\"a\":1}");
+    }
+
+    /// A body length with low byte 0x7B makes the first prefix byte `{` (seen with Headscale at
+    /// 2939 bytes: `7b 0b 00 00 7b 22 ...`).
+    #[test]
+    fn strips_a_prefix_whose_low_byte_is_a_brace() {
+        let mut json = br#"{"Peers":[],"Pad":""#.to_vec();
+        json.resize(2939 - 2, b'x');
+        json.extend_from_slice(br#""}"#);
+        let mut body = (json.len() as u32).to_le_bytes().to_vec();
+        assert_eq!(body[0], b'{');
+        body.extend_from_slice(&json);
+        assert_eq!(strip_length_prefix(body.clone()), json);
+
+        let (mut client, _) = connected(&[
+            raw(HEADERS, END_HEADERS, 1, &[0x88]),
+            raw(DATA, END_STREAM, 1, &body),
+        ]);
+        let received = client.post("/machine/map", b"").unwrap().1;
+        assert!(serde_json::from_slice::<serde_json::Value>(&received).is_ok());
     }
 
     #[test]

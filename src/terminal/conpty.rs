@@ -1,5 +1,5 @@
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::{OsStr, OsString, c_void},
     fs::File,
     io,
     mem::size_of,
@@ -29,7 +29,7 @@ use windows_sys::Win32::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
             DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
             INFINITE, InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread,
             STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
             UpdateProcThreadAttribute, WaitForSingleObject,
         },
@@ -283,53 +283,132 @@ pub fn open(executable: &Path) -> io::Result<Pty> {
 }
 
 impl Attributes {
-    /// An initialized attribute list with room for one attribute.
-    fn new() -> io::Result<Self> {
+    /// An initialized attribute list with room for `count` attributes.
+    fn new(count: u32) -> io::Result<Self> {
         let mut size = 0;
         // The first call queries the allocation size. usize storage preserves the required
         // alignment.
         unsafe {
-            InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+            InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size);
         }
         if size == 0 {
             return Err(io::Error::last_os_error());
         }
         let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
-        if unsafe { InitializeProcThreadAttributeList(buffer.as_mut_ptr().cast(), 1, 0, &mut size) }
-            == 0
+        if unsafe {
+            InitializeProcThreadAttributeList(buffer.as_mut_ptr().cast(), count, 0, &mut size)
+        } == 0
         {
             return Err(io::Error::last_os_error());
         }
         Ok(Self(buffer))
     }
+
+    /// Adds an attribute. Win32 keeps `value`, so it must outlive the process creation.
+    fn add(&mut self, attribute: u32, value: *const c_void, size: usize) -> io::Result<()> {
+        if unsafe {
+            UpdateProcThreadAttribute(
+                self.0.as_mut_ptr().cast(),
+                0,
+                attribute as usize,
+                value,
+                size,
+                null_mut(),
+                null(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// An attribute value for `create_in_job`.
+type Attribute = (u32, *const c_void, usize);
+
+/// Starts a process inside `job` and returns it running.
+///
+/// The job list attribute puts the process in the job at creation, so it cannot outlive a
+/// parent that ends in between. Windows versions that reject the attribute fall back to a
+/// suspended start that joins the job before it resumes.
+fn create_in_job(
+    path: &[u16],
+    command: &mut [u16],
+    inherit_handles: i32,
+    flags: u32,
+    environment: &[u16],
+    startup: &mut STARTUPINFOEXW,
+    attributes: &[Attribute],
+    job: &Job,
+) -> io::Result<Child> {
+    let job_handle = job.0.as_raw_handle();
+    for atomic in [true, false] {
+        let mut list = Attributes::new(attributes.len() as u32 + u32::from(atomic))?;
+        for &(attribute, value, size) in attributes {
+            list.add(attribute, value, size)?;
+        }
+        if atomic {
+            let added = list.add(
+                PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                (&raw const job_handle).cast(),
+                size_of::<HANDLE>(),
+            );
+            if added.is_err() {
+                continue;
+            }
+        }
+        startup.lpAttributeList = list.0.as_mut_ptr().cast();
+        let suspended = if atomic { 0 } else { CREATE_SUSPENDED };
+        let mut child = PROCESS_INFORMATION::default();
+        // Win32 borrows all buffers for the duration of this call and returns owned handles.
+        if unsafe {
+            CreateProcessW(
+                path.as_ptr(),
+                command.as_mut_ptr(),
+                null(),
+                null(),
+                inherit_handles,
+                flags | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | suspended,
+                environment.as_ptr().cast(),
+                null(),
+                &startup.StartupInfo,
+                &mut child,
+            )
+        } == 0
+        {
+            if atomic {
+                continue;
+            }
+            return Err(io::Error::last_os_error());
+        }
+        let (process, thread) = unsafe {
+            (
+                Child(OwnedHandle::from_raw_handle(child.hProcess)),
+                OwnedHandle::from_raw_handle(child.hThread),
+            )
+        };
+        if !atomic {
+            // Dropping `process` on an error path terminates the suspended process.
+            if unsafe { AssignProcessToJobObject(job_handle, process.0.as_raw_handle()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        return Ok(process);
+    }
+    unreachable!("the second attempt returns")
 }
 
 fn spawn(executable: &Path, console: &Console, job: &Job) -> io::Result<Child> {
-    let mut attributes = Attributes::new()?;
-    let list = attributes.0.as_mut_ptr().cast();
-    // The pseudoconsole attribute takes the HPCON value, not the address of the wrapper.
-    if unsafe {
-        UpdateProcThreadAttribute(
-            list,
-            0,
-            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-            console.0 as _,
-            size_of::<HPCON>(),
-            null_mut(),
-            null(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
     startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
     startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
-    startup.lpAttributeList = list;
-    let mut child = PROCESS_INFORMATION::default();
     let current = std::env::current_exe()?;
     let path: Vec<u16> = current.as_os_str().encode_wide().chain([0]).collect();
     // The second argument is a legacy interrupt handle slot kept for command-line
@@ -344,42 +423,25 @@ fn spawn(executable: &Path, console: &Console, job: &Job) -> io::Result<Child> {
         .chain([0])
         .collect();
     let environment = shell_environment(None);
-    // The process starts suspended so it is inside the job before it can create children.
-    // Win32 borrows all buffers for the duration of this call and returns owned handles.
-    if unsafe {
-        CreateProcessW(
-            path.as_ptr(),
-            command.as_mut_ptr(),
-            null(),
-            null(),
-            0,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
-            environment.as_ptr().cast(),
-            null(),
-            &startup.StartupInfo,
-            &mut child,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let (process, thread) = unsafe {
-        (
-            Child(OwnedHandle::from_raw_handle(child.hProcess)),
-            OwnedHandle::from_raw_handle(child.hThread),
-        )
-    };
-    // Dropping `process` on an error path terminates the suspended supervisor.
-    if unsafe { AssignProcessToJobObject(job.0.as_raw_handle(), process.0.as_raw_handle()) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(process)
+    // The pseudoconsole attribute takes the HPCON value, not the address of the wrapper.
+    let attributes = [(
+        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+        console.0 as *const c_void,
+        size_of::<HPCON>(),
+    )];
+    create_in_job(
+        &path,
+        &mut command,
+        0,
+        0,
+        &environment,
+        &mut startup,
+        &attributes,
+        job,
+    )
 }
 
-/// A process on plain pipes with a hidden console and no standard input.
+/// A process on plain pipes with a hidden console.
 ///
 /// Field order is drop order: the job kills the whole process tree first.
 pub struct Piped {
@@ -410,16 +472,13 @@ pub(crate) fn spawn_console_helper(executable: &Path) -> io::Result<Pty<()>> {
     })
 }
 
-/// Starts `"executable" arguments` inside a new job, with `variable` added to its environment.
+/// Starts `"executable" arguments` inside a new job and returns the pipe to its standard input.
 /// Only the three standard handles are inherited, and the Tailscale credentials are removed
 /// from its environment.
-pub fn spawn_piped(
-    executable: &Path,
-    arguments: &str,
-    variable: (&str, &str),
-) -> io::Result<Piped> {
-    let stdin = OwnedHandle::from(File::open("NUL")?);
-    spawn_with_pipes(executable, OsStr::new(arguments), Some(variable), stdin, false)
+pub fn spawn_piped(executable: &Path, arguments: &str) -> io::Result<(Piped, File)> {
+    let (stdin, writer) = pipe()?;
+    let piped = spawn_with_pipes(executable, OsStr::new(arguments), None, stdin, false)?;
+    Ok((piped, File::from(writer)))
 }
 
 fn spawn_with_pipes(
@@ -442,24 +501,13 @@ fn spawn_with_pipes(
             return Err(io::Error::last_os_error());
         }
     }
-    let mut attributes = Attributes::new()?;
-    let list = attributes.0.as_mut_ptr().cast();
     // The handle list restricts inheritance to the child's standard handles. Win32 keeps a
-    // pointer to `inherited`, which outlives the CreateProcessW call below.
-    if unsafe {
-        UpdateProcThreadAttribute(
-            list,
-            0,
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-            inherited.as_ptr().cast(),
-            size_of_val(&inherited),
-            null_mut(),
-            null(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    // pointer to `inherited`, which outlives the process creation below.
+    let attributes = [(
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        inherited.as_ptr().cast(),
+        size_of_val(&inherited),
+    )];
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -474,7 +522,6 @@ fn spawn_with_pipes(
     } else {
         CREATE_NO_WINDOW
     };
-    startup.lpAttributeList = list;
     let path: Vec<u16> = executable.as_os_str().encode_wide().chain([0]).collect();
     let mut command: Vec<u16> = [u16::from(b'"')]
         .into_iter()
@@ -485,43 +532,17 @@ fn spawn_with_pipes(
         .collect();
     let environment = shell_environment(variable);
     let job = Job::new()?;
-    let mut child = PROCESS_INFORMATION::default();
-    // The process starts suspended so it is inside the job before it can create children. A
-    // hidden console (rather than none) lets PowerShell switch native programs to UTF-8.
-    // Win32 borrows all buffers for the duration of this call and returns owned handles.
-    if unsafe {
-        CreateProcessW(
-            path.as_ptr(),
-            command.as_mut_ptr(),
-            null(),
-            null(),
-            1,
-            EXTENDED_STARTUPINFO_PRESENT
-                | CREATE_UNICODE_ENVIRONMENT
-                | CREATE_SUSPENDED
-                | console_flags,
-            environment.as_ptr().cast(),
-            null(),
-            &startup.StartupInfo,
-            &mut child,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let (process, thread) = unsafe {
-        (
-            Child(OwnedHandle::from_raw_handle(child.hProcess)),
-            OwnedHandle::from_raw_handle(child.hThread),
-        )
-    };
-    // Dropping `process` on an error path terminates the suspended child.
-    if unsafe { AssignProcessToJobObject(job.0.as_raw_handle(), process.0.as_raw_handle()) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
-        return Err(io::Error::last_os_error());
-    }
+    // A hidden console (rather than none) lets PowerShell switch native programs to UTF-8.
+    let process = create_in_job(
+        &path,
+        &mut command,
+        1,
+        console_flags,
+        &environment,
+        &mut startup,
+        &attributes,
+        &job,
+    )?;
     // The child holds its own copies; the readers see end of file once every writer exits.
     drop((stdin, stdout_write, stderr_write));
     Ok(Piped {
@@ -532,9 +553,10 @@ fn spawn_with_pipes(
     })
 }
 
-/// Runs inside the pseudoconsole: starts PowerShell with a cleared Ctrl+C ignore flag and waits
-/// for it. `_legacy_handle` is the former interrupt event slot and is ignored.
-pub fn supervise_console(_legacy_handle: usize, executable: &Path) -> io::Result<()> {
+/// Runs inside the pseudoconsole: starts PowerShell with a cleared Ctrl+C ignore flag, waits for
+/// it and returns its exit code. `_legacy_handle` is the former interrupt event slot and is
+/// ignored.
+pub fn supervise_console(_legacy_handle: usize, executable: &Path) -> io::Result<u32> {
     if !executable.is_absolute() || !executable.is_file() {
         return Err(io::Error::other("invalid console child arguments"));
     }
@@ -591,7 +613,7 @@ pub fn supervise_console(_legacy_handle: usize, executable: &Path) -> io::Result
             return Err(io::Error::last_os_error());
         }
         match WaitForSingleObject(child.0.as_raw_handle(), INFINITE) {
-            WAIT_OBJECT_0 => Ok(()),
+            WAIT_OBJECT_0 => Ok(child.exit_code()?.unwrap_or(1)),
             _ => Err(io::Error::last_os_error()),
         }
     }

@@ -2,16 +2,17 @@ use std::{
     error::Error,
     io::{self, IsTerminal, Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream},
-    path::Path,
-    ptr::null,
+    ptr::{null, null_mut},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
     time::{Duration, Instant},
 };
 
+use ring::signature::Ed25519KeyPair;
 use windows_sys::Win32::{
     Foundation::HANDLE,
     System::Console::{
@@ -32,32 +33,56 @@ const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Exit code when the connection ends without the command's exit code (as ssh uses 255).
 pub const CONNECTION_LOST: u32 = 255;
 
-/// Runs `command` on the server and returns its exit code, or opens an interactive session
-/// when `command` is `None` and returns 0.
+/// Finds arguments the client cannot use. These are usage errors, found before connecting.
+pub fn check_arguments(target: Ipv4Addr, command: Option<&str>) -> Result<(), String> {
+    if target.octets()[0] != 100 || !(64..=127).contains(&target.octets()[1]) {
+        return Err("server must be a Tailnet IPv4 address in 100.64.0.0/10".into());
+    }
+    if command.is_some_and(|command| command.len() > session::MAX_COMMAND_LEN) {
+        return Err(format!(
+            "the command is longer than {} bytes",
+            session::MAX_COMMAND_LEN
+        ));
+    }
+    Ok(())
+}
+
+/// Runs `command` on the server, or opens an interactive session when `command` is `None`, and
+/// returns the exit code of the command or shell, as ssh does. The arguments must have passed
+/// `check_arguments`.
 pub fn run(
     target: Ipv4Addr,
-    key_file: &Path,
+    key: &Ed25519KeyPair,
     command: Option<String>,
 ) -> Result<u32, Box<dyn Error>> {
     match command {
         Some(command) => {
-            if command.len() > session::MAX_COMMAND_LEN {
-                return Err(format!(
-                    "the command is longer than {} bytes",
-                    session::MAX_COMMAND_LEN
-                )
-                .into());
-            }
-            let (stream, _) = connect(target, key_file, &Frame::Exec(command))?;
+            let (stream, _) = connect(target, key, &Frame::Exec(command))?;
             execute(stream)
         }
-        None => interactive(target, key_file).map(|()| 0),
+        None if io::stdin().is_terminal() => interactive(target, key),
+        None => {
+            // ssh's message and behavior: the shell reads its commands from standard input.
+            let _ = writeln!(
+                io::stderr(),
+                "Pseudo-terminal will not be allocated because stdin is not a terminal."
+            );
+            let (stream, _) = connect(target, key, &Frame::PipedShell)?;
+            execute(stream)
+        }
     }
 }
 
-/// Relays exec-mode output. Standard input is never read and the connection is never
-/// half-closed: the server treats a closed connection as cancellation.
+/// Relays exec-mode input and output. Standard input goes to the command until it ends, as with
+/// ssh. The connection is never half-closed: the server treats a closed connection as
+/// cancellation.
 fn execute(mut stream: TcpStream) -> Result<u32, Box<dyn Error>> {
+    let writer = Arc::new(Mutex::new(stream.try_clone()?));
+    thread::spawn(move || {
+        // A failed read or write ends the input like end of file: the command may not read it.
+        let _ = send_standard_input(&writer);
+        let _ = send_frame(&writer, &Frame::Hangup);
+    });
     let mut decoder = session::OutputDecoder::default();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
@@ -65,13 +90,13 @@ fn execute(mut stream: TcpStream) -> Result<u32, Box<dyn Error>> {
     loop {
         let count = match stream.read(&mut buffer) {
             Ok(0) => {
-                eprintln!("Error: connection closed before the command finished");
+                let _ = writeln!(stderr, "Error: connection closed before the command finished");
                 return Ok(CONNECTION_LOST);
             }
             Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => {
-                eprintln!("Error: {error}");
+                let _ = writeln!(stderr, "Error: {error}");
                 return Ok(CONNECTION_LOST);
             }
         };
@@ -95,13 +120,9 @@ fn execute(mut stream: TcpStream) -> Result<u32, Box<dyn Error>> {
 /// Connects, authenticates and sends `request`. Returns the stream once the server accepted.
 fn connect(
     target: Ipv4Addr,
-    key_file: &Path,
+    key: &Ed25519KeyPair,
     request: &Frame,
 ) -> Result<(TcpStream, Instant), Box<dyn Error>> {
-    if target.octets()[0] != 100 || !(64..=127).contains(&target.octets()[1]) {
-        return Err("server must be a Tailnet IPv4 address in 100.64.0.0/10".into());
-    }
-    let key = auth::load_key(key_file)?;
     let address = SocketAddrV4::new(target, crate::echo::PORT).into();
     let timing = std::env::var_os("TS_TERMINAL_TIMING").is_some();
     let started = Instant::now();
@@ -137,21 +158,80 @@ fn connect(
             (authenticated - connected).as_millis()
         );
     }
+    // The timeouts cover only the handshake. A session may wait longer for the server to take
+    // input, and a timed-out write would end it as if the input had closed.
     stream.set_read_timeout(None)?;
+    stream.set_write_timeout(None)?;
+    // Probes detect a vanished server without limiting how long a command may stay silent.
+    enable_keepalive(&stream)?;
     Ok((stream, authenticated))
 }
 
-fn interactive(target: Ipv4Addr, key_file: &Path) -> Result<(), Box<dyn Error>> {
-    let timing = std::env::var_os("TS_TERMINAL_TIMING").is_some();
-    let (mut stream, authenticated) = connect(target, key_file, &Frame::Shell)?;
+/// Makes the OS probe an idle connection every 5 s after 15 s of silence and fail reads once
+/// the peer stayed unresponsive (Windows gives up after 10 unanswered probes).
+fn enable_keepalive(stream: &TcpStream) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{SIO_KEEPALIVE_VALS, WSAIoctl, tcp_keepalive};
 
-    let keyboard = io::stdin().is_terminal();
-    let display = io::stdout().is_terminal();
-    let _input_mode = keyboard.then(ConsoleMode::keyboard).transpose()?;
-    let _output_mode = display.then(ConsoleMode::display).transpose()?;
+    let settings = tcp_keepalive {
+        onoff: 1,
+        keepalivetime: 15_000,
+        keepaliveinterval: 5_000,
+    };
+    let mut returned = 0;
+    let result = unsafe {
+        WSAIoctl(
+            stream.as_raw_socket() as usize,
+            SIO_KEEPALIVE_VALS,
+            (&raw const settings).cast(),
+            size_of::<tcp_keepalive>() as u32,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+            None,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn send_standard_input(writer: &Mutex<TcpStream>) -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    let mut buffer = [0; session::MAX_FRAME_PAYLOAD];
+    loop {
+        match input.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(count) => send_data(writer, &buffer[..count])?,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Runs an interactive session on the console and returns the shell's exit code. Standard input
+/// must be a console. As with ssh, standard output may be redirected: the terminal output is
+/// passed on unchanged and the console window gives the terminal size.
+fn interactive(target: Ipv4Addr, key: &Ed25519KeyPair) -> Result<u32, Box<dyn Error>> {
+    let timing = std::env::var_os("TS_TERMINAL_TIMING").is_some();
+    let (mut stream, authenticated) = connect(target, key, &Frame::Shell)?;
+
+    let _input_mode = ConsoleMode::keyboard()?;
+    let _output_mode = io::stdout()
+        .is_terminal()
+        .then(ConsoleMode::display)
+        .transpose()?;
     let writer = Arc::new(Mutex::new(stream.try_clone()?));
-    if display {
-        let mut size = console_size();
+    // The console's screen buffer, also when standard output is redirected.
+    if let Ok(screen) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("CONOUT$")
+    {
+        let mut size = console_size(&screen);
         if let Some((columns, rows)) = size {
             send_frame(&writer, &Frame::Resize { columns, rows })?;
         }
@@ -159,7 +239,7 @@ fn interactive(target: Ipv4Addr, key_file: &Path) -> Result<(), Box<dyn Error>> 
         thread::spawn(move || {
             loop {
                 thread::sleep(RESIZE_POLL_INTERVAL);
-                let current = console_size();
+                let current = console_size(&screen);
                 if let Some((columns, rows)) = current
                     && current != size
                 {
@@ -174,21 +254,11 @@ fn interactive(target: Ipv4Addr, key_file: &Path) -> Result<(), Box<dyn Error>> 
     {
         let writer = Arc::clone(&writer);
         thread::spawn(move || {
-            let result = if keyboard {
-                send_keyboard_input(&writer)
-            } else {
-                send_piped_input(&writer)
+            let how = match send_keyboard_input(&writer) {
+                Ok(()) => Shutdown::Write,
+                Err(_) => Shutdown::Both,
             };
-            // The server ends the session on a half-close, so piped input keeps the write side
-            // open after `exit` and lets PowerShell finish and close the connection itself.
-            let how = match result {
-                Ok(()) if keyboard => Some(Shutdown::Write),
-                Ok(()) => None,
-                Err(_) => Some(Shutdown::Both),
-            };
-            if let Some(how) = how
-                && let Ok(stream) = writer.lock()
-            {
+            if let Ok(stream) = writer.lock() {
                 let _ = stream.shutdown(how);
             }
         });
@@ -199,14 +269,23 @@ fn interactive(target: Ipv4Addr, key_file: &Path) -> Result<(), Box<dyn Error>> 
             authenticated.elapsed().as_millis()
         );
     }
-    if display {
-        copy_terminal_output(&mut stream, &mut io::stdout().lock())?;
-    } else {
-        let mut output = strip_ansi_escapes::Writer::new(io::stdout().lock());
-        io::copy(&mut stream, &mut output)?;
-        output.flush()?;
-    }
-    Ok(())
+    let result = copy_terminal_output(&mut stream, &mut io::stdout().lock());
+    // ssh's messages at the end of a session with a terminal.
+    let mut stderr = io::stderr();
+    let exit_code = match result {
+        _ if DISCONNECTED.load(Ordering::Relaxed) => CONNECTION_LOST,
+        Ok(Some(code)) => code,
+        Ok(None) => {
+            let _ = writeln!(stderr, "Connection to {target} closed by remote host.");
+            CONNECTION_LOST
+        }
+        Err(error) => {
+            let _ = writeln!(stderr, "Error: {error}");
+            CONNECTION_LOST
+        }
+    };
+    let _ = writeln!(stderr, "Connection to {target} closed.");
+    Ok(exit_code)
 }
 
 fn send_frame(writer: &Mutex<TcpStream>, frame: &Frame) -> io::Result<()> {
@@ -229,24 +308,43 @@ fn write_frames(writer: &Mutex<TcpStream>, bytes: &[u8]) -> io::Result<()> {
     stream.write_all(bytes)
 }
 
-fn copy_terminal_output(input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
+/// Copies the server's terminal output to `output` until the shell's exit code arrives. Returns
+/// `None` when the connection ends without one.
+fn copy_terminal_output(
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> io::Result<Option<u32>> {
     let mut buffer = [0; 8192];
+    let mut decoder = session::OutputDecoder::default();
     let mut filter = OutputFilter::default();
     let mut filtered = Vec::with_capacity(buffer.len());
     loop {
-        match input.read(&mut buffer) {
+        let count = match input.read(&mut buffer) {
             Ok(0) => {
                 output.write_all(filter.finish())?;
-                return output.flush();
-            }
-            Ok(count) => {
-                filtered.clear();
-                filter.filter(&buffer[..count], &mut filtered);
-                output.write_all(&filtered)?;
                 output.flush()?;
+                return Ok(None);
             }
+            Ok(count) => count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
+        };
+        decoder.extend(&buffer[..count]);
+        while let Some(item) = decoder.next_output().map_err(io::Error::other)? {
+            match item {
+                session::Output::Stdout(bytes) => {
+                    filtered.clear();
+                    filter.filter(&bytes, &mut filtered);
+                    output.write_all(&filtered)?;
+                    output.flush()?;
+                }
+                session::Output::Stderr(_) => {}
+                session::Output::Exit(code) => {
+                    output.write_all(filter.finish())?;
+                    output.flush()?;
+                    return Ok(Some(code));
+                }
+            }
         }
     }
 }
@@ -315,8 +413,102 @@ fn send_keyboard_input(writer: &Mutex<TcpStream>) -> io::Result<()> {
             }
         }
     });
-    forward_keys(&received, ESCAPE_WAIT, |bytes| send_data(writer, bytes))?;
+    let mut escape = LocalEscape::new();
+    let (mut filtered, mut local) = (Vec::new(), Vec::new());
+    forward_keys(&received, ESCAPE_WAIT, |bytes| {
+        filtered.clear();
+        local.clear();
+        let disconnect = escape.filter(bytes, &mut filtered, &mut local);
+        if !local.is_empty() {
+            let mut stderr = io::stderr();
+            let _ = stderr.write_all(&local).and_then(|()| stderr.flush());
+        }
+        if disconnect {
+            DISCONNECTED.store(true, Ordering::Relaxed);
+            return Err(io::Error::other("disconnected by the escape character"));
+        }
+        send_data(writer, &filtered)
+    })?;
     send_frame(writer, &Frame::Hangup)
+}
+
+/// Set when the user ended the session with `~.`.
+static DISCONNECTED: AtomicBool = AtomicBool::new(false);
+
+/// ssh's escape help, limited to the escapes this client supports.
+const ESCAPE_HELP: &[u8] = b"~?\r\n\
+Supported escape sequences:\r\n \
+~.   - terminate connection\r\n \
+~C   - open a command line\r\n \
+~#   - list forwarded connections\r\n \
+~?   - this message\r\n \
+~~   - send the escape character by typing it twice\r\n\
+(Note that escapes are only recognized immediately after newline.)\r\n";
+
+/// ssh's escape character, recognized at the start of a line: `~.` ends the session, `~?` and
+/// `~#` print what ssh prints, `~C` reports the command line as disabled (ssh's default), and
+/// `~~` sends one `~`. ssh's escapes that need features this client lacks (`~B`, `~R`, `~V`,
+/// `~v`, `~^Z`, `~&`) are reported as not available. Any other character after `~` is sent with
+/// it.
+struct LocalEscape {
+    line_start: bool,
+    tilde: bool,
+}
+
+impl LocalEscape {
+    fn new() -> Self {
+        Self { line_start: true, tilde: false }
+    }
+
+    /// Appends the bytes to send to `output` and the messages for the user to `local`. Returns
+    /// `true` when the user asked to disconnect.
+    fn filter(&mut self, bytes: &[u8], output: &mut Vec<u8>, local: &mut Vec<u8>) -> bool {
+        for &byte in bytes {
+            if self.tilde {
+                self.tilde = false;
+                // A handled escape leaves the line start in place, as in ssh.
+                match byte {
+                    b'.' => {
+                        local.extend_from_slice(b"~.\r\n");
+                        return true;
+                    }
+                    b'?' => {
+                        local.extend_from_slice(ESCAPE_HELP);
+                        continue;
+                    }
+                    b'#' => {
+                        local.extend_from_slice(
+                            b"The following connections are open:\r\n  #0 client-session\r\n",
+                        );
+                        continue;
+                    }
+                    b'C' => {
+                        local.extend_from_slice(b"commandline disabled\r\n");
+                        continue;
+                    }
+                    b'B' | b'R' | b'V' | b'v' | b'&' | 0x1A => {
+                        let name: &[u8] = if byte == 0x1A { b"^Z" } else { &[byte] };
+                        local.push(b'~');
+                        local.extend_from_slice(name);
+                        local.extend_from_slice(b" escape not available\r\n");
+                        continue;
+                    }
+                    b'~' => {
+                        output.push(byte);
+                        self.line_start = false;
+                        continue;
+                    }
+                    _ => output.push(b'~'),
+                }
+            } else if self.line_start && byte == b'~' {
+                self.tilde = true;
+                continue;
+            }
+            output.push(byte);
+            self.line_start = byte == b'\r' || byte == b'\n';
+        }
+        false
+    }
 }
 
 /// How long an unfinished escape sequence waits for the rest of its bytes.
@@ -395,32 +587,6 @@ fn read_console(handle: HANDLE, units: &mut [u16]) -> io::Result<usize> {
     Ok(read as usize)
 }
 
-fn send_piped_input(writer: &Mutex<TcpStream>) -> io::Result<()> {
-    let mut input = io::stdin().lock();
-    let mut buffer = [0; 1024];
-    let mut last_was_cr = false;
-    loop {
-        let count = match input.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        let mut translated = Vec::with_capacity(count + 8);
-        for &byte in &buffer[..count] {
-            if byte == b'\n' && !last_was_cr {
-                translated.push(b'\r');
-            }
-            if byte != b'\n' {
-                translated.push(byte);
-            }
-            last_was_cr = byte == b'\r';
-        }
-        send_data(writer, &translated)?;
-    }
-    send_data(writer, b"\rexit\r")
-}
-
 /// Converts console UTF-16 to UTF-8, keeping a high surrogate split across reads.
 #[derive(Default)]
 struct Utf16Decoder {
@@ -444,11 +610,13 @@ impl Utf16Decoder {
     }
 }
 
-/// The visible window size of the console attached to standard output.
-fn console_size() -> Option<(u16, u16)> {
+/// The visible window size of the console screen buffer `screen`.
+fn console_size(screen: &std::fs::File) -> Option<(u16, u16)> {
+    use std::os::windows::io::AsRawHandle;
+
     let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
-    // The standard output handle belongs to this process's console and stays open.
-    if unsafe { GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) } == 0 {
+    // `screen` stays open for the call.
+    if unsafe { GetConsoleScreenBufferInfo(screen.as_raw_handle(), &mut info) } == 0 {
         return None;
     }
     window_size(
@@ -513,12 +681,60 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn keepalive_is_enabled_on_the_connection() {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{SO_KEEPALIVE, SOL_SOCKET, getsockopt};
+
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let enabled = |stream: &TcpStream| {
+            let mut value = 0u32;
+            let mut length = 4i32;
+            let result = unsafe {
+                getsockopt(
+                    stream.as_raw_socket() as usize,
+                    SOL_SOCKET,
+                    SO_KEEPALIVE,
+                    (&raw mut value).cast(),
+                    &mut length,
+                )
+            };
+            assert_eq!(result, 0);
+            value != 0
+        };
+        assert!(!enabled(&stream));
+        enable_keepalive(&stream).unwrap();
+        assert!(enabled(&stream));
+    }
+
+    #[test]
+    fn rejects_unusable_arguments_before_connecting() {
+        let tailnet = Ipv4Addr::new(100, 64, 0, 1);
+        assert!(check_arguments(tailnet, None).is_ok());
+        let longest = "x".repeat(session::MAX_COMMAND_LEN);
+        assert!(check_arguments(tailnet, Some(&longest)).is_ok());
+        assert!(check_arguments(Ipv4Addr::new(192, 168, 1, 5), None).is_err());
+        assert!(check_arguments(Ipv4Addr::new(100, 128, 0, 1), None).is_err());
+        assert!(check_arguments(tailnet, Some(&format!("{longest}x"))).is_err());
+    }
+
+    #[test]
     fn displays_echo_before_reading_more_input() {
         let visible = RefCell::new(Vec::new());
         let mut output = io::LineWriter::new(VisibleOutput(&visible));
         let mut sent = false;
         let mut input = EchoInput(&visible, &mut sent);
-        copy_terminal_output(&mut input, &mut output).unwrap();
+        assert_eq!(copy_terminal_output(&mut input, &mut output).unwrap(), None);
+    }
+
+    #[test]
+    fn returns_the_shell_exit_code() {
+        let mut bytes = Vec::new();
+        session::Output::Stdout(b"bye\x1b[?9001h".to_vec()).encode(&mut bytes);
+        session::Output::Exit(3).encode(&mut bytes);
+        let mut shown = Vec::new();
+        let code = copy_terminal_output(&mut &bytes[..], &mut shown).unwrap();
+        assert_eq!((shown, code), (b"bye".to_vec(), Some(3)));
     }
 
     #[test]
@@ -614,6 +830,40 @@ mod tests {
     }
 
     #[test]
+    fn handles_the_ssh_escape_character() {
+        let run_local = |chunks: &[&[u8]]| {
+            let mut escape = LocalEscape::new();
+            let (mut sent, mut local) = (Vec::new(), Vec::new());
+            for chunk in chunks {
+                if escape.filter(chunk, &mut sent, &mut local) {
+                    return (sent, true, local);
+                }
+            }
+            (sent, false, local)
+        };
+        let run = |chunks: &[&[u8]]| {
+            let (sent, disconnect, _) = run_local(chunks);
+            (sent, disconnect)
+        };
+        assert_eq!(run(&[b"a~.b"]), (b"a~.b".to_vec(), false));
+        assert_eq!(run(&[b"ab\r~."]), (b"ab\r".to_vec(), true));
+        assert_eq!(run(&[b"~", b"."]), (Vec::new(), true));
+        assert_eq!(run(&[b"~~x\r~", b"~y"]), (b"~x\r~y".to_vec(), false));
+        assert_eq!(run(&[b"\r~x"]), (b"\r~x".to_vec(), false));
+        assert_eq!(run_local(&[b"~."]).2, b"~.\r\n");
+        // Handled escapes send nothing and keep the line start, as in ssh.
+        let (sent, disconnect, local) = run_local(&[b"~?~#~C~B~\x1a~."]);
+        assert_eq!((sent, disconnect), (Vec::new(), true));
+        let local = String::from_utf8(local).unwrap();
+        assert!(local.starts_with("~?\r\nSupported escape sequences:\r\n ~.   - "), "{local}");
+        assert!(local.contains("The following connections are open:\r\n"), "{local}");
+        assert!(local.contains("commandline disabled\r\n"), "{local}");
+        assert!(local.contains("~B escape not available\r\n"), "{local}");
+        assert!(local.ends_with("~^Z escape not available\r\n~.\r\n"), "{local}");
+        assert_eq!(run(&[b"x~?"]), (b"x~?".to_vec(), false));
+    }
+
+    #[test]
     fn computes_visible_window_size() {
         assert_eq!(window_size(0, 10, 119, 39), Some((120, 30)));
         assert_eq!(window_size(5, 0, 4, 0), None);
@@ -628,8 +878,10 @@ mod tests {
                 return Ok(0);
             }
             *self.1 = true;
-            buffer[0] = b'a';
-            Ok(1)
+            let mut frame = Vec::new();
+            session::Output::Stdout(b"a".to_vec()).encode(&mut frame);
+            buffer[..frame.len()].copy_from_slice(&frame);
+            Ok(frame.len())
         }
     }
 

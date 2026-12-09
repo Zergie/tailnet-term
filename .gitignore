@@ -1,4 +1,5 @@
 /target/
+/docs/specs
 *.key
 *.state
 /terminal-tailnet-state.bin

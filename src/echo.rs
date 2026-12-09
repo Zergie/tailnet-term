@@ -66,14 +66,18 @@ struct NodeKeys {
 
 impl NodeKeys {
     fn load(path: &Path) -> Result<Option<Self>, Box<dyn Error>> {
+        let name = path.display();
         let encrypted = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(format!("cannot read the state file {name}: {error}").into()),
         };
-        let mut bytes = auth::dpapi(&encrypted, false)?;
+        let invalid = || format!("{name} is not a state file made by this server for this Windows user; delete it or pass another path");
+        let Ok(mut bytes) = auth::dpapi(&encrypted, false) else {
+            return Err(invalid().into());
+        };
         if bytes.len() != 96 || bytes.as_chunks::<32>().0.contains(&[0; 32]) {
-            return Err("invalid Tailnet state file".into());
+            return Err(invalid().into());
         }
         let keys = Self {
             machine: Keys::from_private(bytes[..32].try_into()?),
@@ -96,10 +100,111 @@ impl NodeKeys {
             .write(true)
             .create_new(true)
             .open(path)?;
-        file.write_all(&encrypted)?;
-        file.sync_all()?;
+        if let Err(error) = file.write_all(&encrypted).and_then(|()| file.sync_all()) {
+            drop(file);
+            // A truncated state file would block every later start.
+            let _ = fs::remove_file(path);
+            return Err(error.into());
+        }
         Ok(())
     }
+}
+
+/// A state file written before enrollment. It is removed when dropped, unless kept, so a
+/// failed enrollment leaves no identity behind that control never registered. A new identity
+/// that replaces a rejected one is written next to the state file and moved over it only once
+/// control registered it, so a failed re-enrollment keeps the old file.
+struct EnrollmentState<'a> {
+    path: PathBuf,
+    replaces: Option<&'a Path>,
+    keep: bool,
+}
+
+impl<'a> EnrollmentState<'a> {
+    /// Where a replacing identity waits until it is moved over `state_file`.
+    fn staged_path(state_file: &Path) -> PathBuf {
+        let mut path = state_file.as_os_str().to_owned();
+        path.push(".new");
+        PathBuf::from(path)
+    }
+
+    fn create(keys: &NodeKeys, state_file: &'a Path, replace: bool) -> Result<Self, Box<dyn Error>> {
+        let path = if replace {
+            Self::staged_path(state_file)
+        } else {
+            state_file.to_owned()
+        };
+        if replace {
+            // Left over from an interrupted re-enrollment that control never confirmed.
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+                _ => {}
+            }
+        }
+        keys.save(&path)
+            .map_err(|error| format!("cannot write the state file {}: {error}", path.display()))?;
+        Ok(Self {
+            path,
+            replaces: replace.then_some(state_file),
+            keep: false,
+        })
+    }
+
+    fn keep(mut self) -> Result<(), Box<dyn Error>> {
+        // Control registered this identity: keep its file even if it cannot be moved.
+        self.keep = true;
+        if let Some(target) = self.replaces {
+            fs::rename(&self.path, target).map_err(|error| {
+                format!(
+                    "cannot replace the state file {} with the new identity in {}: {error}",
+                    target.display(),
+                    self.path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for EnrollmentState<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The identity of an earlier re-enrollment that control registered but that could not be moved
+/// over the state file, if any.
+fn staged_identity(state_file: &Path) -> Result<Option<NodeKeys>, Box<dyn Error>> {
+    NodeKeys::load(&EnrollmentState::staged_path(state_file))
+}
+
+/// How control answered `/machine/register`.
+#[derive(Debug, PartialEq, Eq)]
+enum Registration {
+    Authorized,
+    /// Registered, but waiting for device approval.
+    Pending,
+    Rejected(String),
+}
+
+fn registration_outcome(response: &Value) -> Registration {
+    let text = |field: &str| response[field].as_str().filter(|value| !value.is_empty());
+    if let Some(error) = text("Error") {
+        return Registration::Rejected(error.to_owned());
+    }
+    if response["NodeKeyExpired"].as_bool() == Some(true) {
+        return Registration::Rejected("the node key has expired".to_owned());
+    }
+    if response["MachineAuthorized"].as_bool() == Some(true) {
+        return Registration::Authorized;
+    }
+    if text("AuthURL").is_some() {
+        // Control asks for an interactive login: the auth key was not accepted.
+        return Registration::Rejected("control requires an interactive login".to_owned());
+    }
+    Registration::Pending
 }
 
 fn encoded(prefix: &str, public: &[u8; 32]) -> String {
@@ -461,6 +566,71 @@ unsafe extern "system" fn stop_on_ctrl_c(event: u32) -> i32 {
     }
 }
 
+/// Registers `keys` with control, with `auth_key` when enrolling, over a new control connection.
+fn register(
+    keys: &NodeKeys,
+    auth_key: Option<&str>,
+    hostinfo: &Value,
+) -> Result<(Http2Client, Registration), Box<dyn Error>> {
+    let mut control = open_control(&keys.machine.private)?;
+    let mut registration = json!({
+        "Version":90,"NodeKey":encoded("nodekey:", &keys.node.public),
+        "MachineKey":encoded("mkey:", &keys.machine.public),
+        "DiscoKey":encoded("discokey:", &keys.disco.public),"Hostinfo":hostinfo,"Ephemeral":false
+    });
+    if let Some(auth_key) = auth_key {
+        registration["Auth"] = json!({"AuthKey":auth_key});
+    }
+    let response = request(&mut control, "/machine/register", &registration)?;
+    Ok((control, registration_outcome(&response)))
+}
+
+/// Enrolls a new identity with `auth_key` and stores it in `state_file`, replacing the file
+/// there when `replace` is set.
+fn enroll(
+    state_file: &Path,
+    replace: bool,
+    auth_key: &str,
+    hostinfo: &Value,
+) -> Result<(NodeKeys, Http2Client), Box<dyn Error>> {
+    if !auth_key.starts_with("tskey-auth-") {
+        return Err("TS_AUTH_KEY is not a Tailnet auth key".into());
+    }
+    let keys = NodeKeys {
+        machine: Keys::random()?,
+        node: Keys::random()?,
+        disco: Keys::random()?,
+    };
+    // Persist the new identity before control sees the key: a one-time key is spent on
+    // registration, so the identity it registers must survive. Until control registered the
+    // node, a failure removes the new state file again.
+    let enrollment = EnrollmentState::create(&keys, state_file, replace)?;
+    let (control, outcome) = register(&keys, Some(auth_key), hostinfo)?;
+    match outcome {
+        Registration::Authorized => {
+            enrollment.keep()?;
+            Ok((keys, control))
+        }
+        Registration::Pending => {
+            // Control knows this identity now: keep it, so the next start resumes without a
+            // new auth key once the device is approved.
+            enrollment.keep()?;
+            Err(awaiting_approval(state_file))
+        }
+        Registration::Rejected(reason) => {
+            Err(format!("Tailscale did not authorize the node: {reason}").into())
+        }
+    }
+}
+
+fn awaiting_approval(state_file: &Path) -> Box<dyn Error> {
+    format!(
+        "the node waits for device approval; approve it in the Tailscale admin console, then start the server again with the state file {}",
+        state_file.display()
+    )
+    .into()
+}
+
 fn run_service(
     peer_ip: Ipv4Addr,
     key: auth::PublicKey,
@@ -484,15 +654,60 @@ fn run_service(
         Err(std::env::VarError::NotPresent) => None,
         Err(error) => return Err(error.into()),
     };
-    let existing = NodeKeys::load(state_file)?;
-    let enrolling = existing.is_none();
-    let keys = if let Some(keys) = existing {
-        keys
-    } else {
-        NodeKeys {
-            machine: Keys::random()?,
-            node: Keys::random()?,
-            disco: Keys::random()?,
+    let hostinfo = json!({"Hostname":"mpe-windows-terminal", "OS":"windows", "GoArch":"amd64",
+        "NetInfo":{"WorkingIPv4":true,"PreferredDERP":configured_region.unwrap_or(0),"LinkType":"wired"}});
+    let auth_key = std::env::var("TS_AUTH_KEY").ok();
+    let (keys, mut control) = match NodeKeys::load(state_file)? {
+        Some(keys) => {
+            let (control, outcome) = register(&keys, None, &hostinfo)?;
+            match outcome {
+                Registration::Authorized => (keys, control),
+                Registration::Pending => return Err(awaiting_approval(state_file)),
+                // Tailscale removes an ephemeral node some time after it went offline, and its
+                // identity is then rejected for good: enroll a new one when a key is at hand.
+                Registration::Rejected(reason) => {
+                    let Some(auth_key) = auth_key else {
+                        return Err(format!(
+                            "Tailscale did not authorize the node in the state file {}: {reason}; set TS_AUTH_KEY to enroll a new node in its place",
+                            state_file.display()
+                        )
+                        .into());
+                    };
+                    // A new identity that control registered earlier, but that could not be
+                    // moved over the state file, is used before a spent key is tried again.
+                    let mut resumed = None;
+                    if let Some(staged) = staged_identity(state_file)? {
+                        let (control, outcome) = register(&staged, None, &hostinfo)?;
+                        match outcome {
+                            Registration::Authorized => resumed = Some((staged, control)),
+                            Registration::Pending => return Err(awaiting_approval(state_file)),
+                            Registration::Rejected(_) => {}
+                        }
+                    }
+                    if let Some((staged, control)) = resumed {
+                        let from = EnrollmentState::staged_path(state_file);
+                        if let Err(error) = fs::rename(&from, state_file) {
+                            eprintln!(
+                                "cannot replace the state file {} with the identity in {}: {error}",
+                                state_file.display(),
+                                from.display()
+                            );
+                        }
+                        (staged, control)
+                    } else {
+                        eprintln!(
+                            "Tailscale rejected the node in the state file {} ({reason}); enrolling a new node with TS_AUTH_KEY",
+                            state_file.display()
+                        );
+                        enroll(state_file, true, &auth_key, &hostinfo)?
+                    }
+                }
+            }
+        }
+        None => {
+            let auth_key = auth_key
+                .ok_or("set TS_AUTH_KEY to a one-time Tailnet auth key for initial enrollment")?;
+            enroll(state_file, false, &auth_key, &hostinfo)?
         }
     };
     let NodeKeys {
@@ -500,32 +715,8 @@ fn run_service(
         node,
         disco,
     } = &keys;
-    let mut control = open_control(&machine.private)?;
-    let hostinfo = json!({"Hostname":"mpe-windows-terminal", "OS":"windows", "GoArch":"amd64",
-        "NetInfo":{"WorkingIPv4":true,"PreferredDERP":configured_region.unwrap_or(0),"LinkType":"wired"}});
     let node_name = encoded("nodekey:", &node.public);
     let disco_name = encoded("discokey:", &disco.public);
-    let mut registration = json!({
-        "Version":90,"NodeKey":node_name,"MachineKey":encoded("mkey:",&machine.public),
-        "DiscoKey":disco_name,"Hostinfo":hostinfo,"Ephemeral":false
-    });
-    if enrolling {
-        let auth_key = std::env::var("TS_AUTH_KEY")
-            .map_err(|_| "set TS_AUTH_KEY to a one-time Tailnet auth key for initial enrollment")?;
-        if !auth_key.starts_with("tskey-auth-") {
-            return Err("TS_AUTH_KEY is not a Tailnet auth key".into());
-        }
-        registration["Auth"] = json!({"AuthKey":auth_key});
-    }
-    let register = request(&mut control, "/machine/register", &registration)?;
-    if register["MachineAuthorized"].as_bool() != Some(true)
-        || register["NodeKeyExpired"].as_bool() == Some(true)
-    {
-        return Err("Tailscale did not authorize the node; check its enrollment or the device approval policy".into());
-    }
-    if enrolling {
-        keys.save(state_file)?;
-    }
     let mut map_request = json!({"Version":90,"NodeKey":node_name,"DiscoKey":disco_name,"Hostinfo":hostinfo,
         "Stream":false,"OmitPeers":false,"ReadOnly":false,"Endpoints":[],"Compress":""});
     let mut map = request(&mut control, "/machine/map", &map_request)?;
@@ -611,8 +802,8 @@ fn serve(
         if let Some(relay) = &mut links.relay {
             let result = match relay.frame() {
                 Ok(Some((0x15, _))) => Err("DERP asked the server to reconnect".into()),
-                Ok(Some((12, data))) if data.len() == 8 => {
-                    relay.write_frame(13, &data).map_err(Into::into)
+                Ok(Some((derp::FRAME_PING, data))) if data.len() == 8 => {
+                    relay.write_frame(derp::FRAME_PONG, &data).map_err(Into::into)
                 }
                 Ok(Some((5, data)))
                     if peer.authorized && data.get(..32) == Some(peer.keys.node.as_slice()) =>
@@ -814,5 +1005,133 @@ mod tests {
         assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30]);
         backoff.reset();
         assert_eq!(backoff.next(), BACKOFF_MIN);
+    }
+
+    #[test]
+    fn classifies_registration_responses() {
+        let outcome = |value: Value| registration_outcome(&value);
+        assert_eq!(
+            outcome(json!({"MachineAuthorized": true})),
+            Registration::Authorized
+        );
+        assert_eq!(
+            outcome(json!({"MachineAuthorized": false, "AuthURL": ""})),
+            Registration::Pending
+        );
+        assert_eq!(
+            outcome(json!({"MachineAuthorized": false, "Error": "invalid key"})),
+            Registration::Rejected("invalid key".to_owned())
+        );
+        assert!(matches!(
+            outcome(json!({"MachineAuthorized": false, "AuthURL": "https://login"})),
+            Registration::Rejected(_)
+        ));
+        assert!(matches!(
+            outcome(json!({"MachineAuthorized": true, "NodeKeyExpired": true})),
+            Registration::Rejected(_)
+        ));
+    }
+
+    fn scratch_path(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "tailnet-term-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        path
+    }
+
+    fn node_keys() -> NodeKeys {
+        NodeKeys {
+            machine: Keys::from_private([1; 32]),
+            node: Keys::from_private([2; 32]),
+            disco: Keys::from_private([3; 32]),
+        }
+    }
+
+    #[test]
+    fn enrollment_state_is_removed_unless_kept() {
+        let path = scratch_path("enrollment.state");
+        drop(EnrollmentState::create(&node_keys(), &path, false).unwrap());
+        assert!(!path.exists(), "a failed enrollment must not leave a state file");
+
+        EnrollmentState::create(&node_keys(), &path, false)
+            .unwrap()
+            .keep()
+            .unwrap();
+        let loaded = NodeKeys::load(&path).unwrap().expect("kept state file");
+        assert_eq!(loaded.node.private, [2; 32]);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn re_enrollment_replaces_the_state_file_only_when_kept() {
+        let path = scratch_path("re-enrollment.state");
+        let staged = PathBuf::from(format!("{}.new", path.display()));
+        let old = NodeKeys {
+            machine: Keys::from_private([7; 32]),
+            node: Keys::from_private([8; 32]),
+            disco: Keys::from_private([9; 32]),
+        };
+        old.save(&path).unwrap();
+        // A leftover from an interrupted re-enrollment does not block the next one.
+        fs::write(&staged, b"stale").unwrap();
+
+        drop(EnrollmentState::create(&node_keys(), &path, true).unwrap());
+        assert!(!staged.exists(), "a failed re-enrollment must remove the new identity");
+        let loaded = NodeKeys::load(&path).unwrap().expect("old state file");
+        assert_eq!(loaded.node.private, [8; 32], "a failed re-enrollment keeps the old identity");
+
+        EnrollmentState::create(&node_keys(), &path, true)
+            .unwrap()
+            .keep()
+            .unwrap();
+        assert!(!staged.exists());
+        let loaded = NodeKeys::load(&path).unwrap().expect("replaced state file");
+        assert_eq!(loaded.node.private, [2; 32]);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn registered_identity_survives_a_failed_move_and_can_be_resumed() {
+        let path = scratch_path("unmovable.state");
+        // A directory cannot be replaced by a file, so the move fails.
+        fs::create_dir(&path).unwrap();
+        let enrollment = EnrollmentState::create(&node_keys(), &path, true).unwrap();
+        assert!(enrollment.keep().is_err());
+        let staged = EnrollmentState::staged_path(&path);
+        let loaded = NodeKeys::load(&staged).unwrap().expect("registered identity is kept");
+        assert_eq!(loaded.node.private, [2; 32]);
+        // Resuming must not delete it, as a new enrollment does for an unconfirmed leftover.
+        let resumed = staged_identity(&path).unwrap().expect("staged identity");
+        assert_eq!(resumed.node.private, [2; 32]);
+        assert!(staged.exists());
+        fs::remove_file(&staged).unwrap();
+        fs::remove_dir(&path).unwrap();
+    }
+
+    #[test]
+    fn unwritable_state_path_fails_before_enrollment() {
+        let path = scratch_path("missing-dir").join("server.state");
+        assert!(node_keys().save(&path).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn unusable_state_files_are_named_in_the_error() {
+        let empty = scratch_path("empty.state");
+        fs::write(&empty, b"").unwrap();
+        let folder = scratch_path("folder.state");
+        let _ = fs::remove_dir(&folder);
+        fs::create_dir(&folder).unwrap();
+        for path in [&empty, &folder] {
+            let error = NodeKeys::load(path).err().expect("unusable state file");
+            assert!(
+                error.to_string().contains(&path.display().to_string()),
+                "{error}"
+            );
+        }
+        fs::remove_file(&empty).unwrap();
+        fs::remove_dir(&folder).unwrap();
     }
 }

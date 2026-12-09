@@ -27,8 +27,12 @@ struct Adapter {
 }
 
 pub fn run() -> Result<(), Box<dyn Error>> {
-    println!("{}", pick(&adapters()?)?);
+    println!("{}", tailnet_ip()?);
     Ok(())
+}
+
+pub fn tailnet_ip() -> Result<Ipv4Addr, Box<dyn Error>> {
+    Ok(pick(&adapters()?)?)
 }
 
 fn pick(adapters: &[Adapter]) -> Result<Ipv4Addr, &'static str> {

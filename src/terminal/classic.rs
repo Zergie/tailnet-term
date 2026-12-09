@@ -28,7 +28,8 @@ use super::{
     session::{Frame, FrameDecoder},
 };
 
-pub fn run(executable: &Path) -> io::Result<()> {
+/// Bridges the console to the byte stream and returns the shell's exit code.
+pub fn run(executable: &Path) -> io::Result<u32> {
     let arguments: &[&str] = match executable.file_name().and_then(|name| name.to_str()) {
         Some(name) if name.eq_ignore_ascii_case("cmd.exe") => &["/D"],
         Some(name) if name.eq_ignore_ascii_case("pwsh.exe")
@@ -87,12 +88,12 @@ pub fn run(executable: &Path) -> io::Result<()> {
     let mut client = io::stdout().lock();
     let mut activity = Instant::now();
     loop {
-        let exited = shell.try_wait()?.is_some();
+        let exited = shell.try_wait()?;
         if screen.render(output_handle, &mut client)? {
             activity = Instant::now();
         }
-        if exited {
-            return Ok(());
+        if let Some(status) = exited {
+            return Ok(status.code().map_or(1, |code| code as u32));
         }
         // Incoming keys wake the bridge immediately. Only console output needs polling.
         let interval = if activity.elapsed() < Duration::from_millis(200) {
@@ -108,17 +109,18 @@ pub fn run(executable: &Path) -> io::Result<()> {
                     match frame {
                         Frame::Data(bytes) => keyboard.send(input_handle, &bytes)?,
                         Frame::Resize { columns, rows } => {
+                            screen.client_rows = usize::from(rows);
                             if let Err(error) = screen::resize(output_handle, columns, rows) {
                                 eprintln!("Classic terminal resize to {columns}x{rows}: {error}");
                             }
                         }
-                        Frame::Hangup => return Ok(()),
+                        Frame::Hangup => return Ok(1),
                         _ => return Err(io::Error::other("invalid classic terminal frame")),
                     }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(RecvTimeoutError::Disconnected) => return Ok(1),
         }
     }
 }

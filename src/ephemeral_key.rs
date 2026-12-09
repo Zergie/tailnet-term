@@ -17,6 +17,12 @@ use windows_sys::Win32::Networking::WinHttp::{
 use windows_sys::core::w;
 
 pub fn create(tags: Vec<String>) -> Result<(), Box<dyn Error>> {
+    println!("{}", create_key(tags)?);
+    Ok(())
+}
+
+/// Mints a single-use ephemeral auth key and returns its `tskey-auth-` value.
+pub fn create_key(tags: Vec<String>) -> Result<String, Box<dyn Error>> {
     let api_key = credential("TAILSCALE_API_KEY");
     let client_id = credential("TAILSCALE_OAUTH_CLIENT_ID");
     let client_secret = credential("TAILSCALE_OAUTH_CLIENT_SECRET");
@@ -81,8 +87,7 @@ pub fn create(tags: Vec<String>) -> Result<(), Box<dyn Error>> {
         .as_str()
         .filter(|key| key.starts_with("tskey-auth-"))
         .ok_or("Tailscale returned no auth key")?;
-    println!("{key}");
-    Ok(())
+    Ok(key.to_owned())
 }
 
 fn credential(name: &str) -> Option<String> {

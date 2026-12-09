@@ -103,12 +103,14 @@ impl Shell {
         })
     }
 
-    pub fn input(&self, bytes: Vec<u8>) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
-        match self.input.try_send(Frame::Data(bytes)) {
-            Ok(()) => Ok(None),
-            Err(TrySendError::Full(Frame::Data(bytes))) => Ok(Some(bytes)),
-            Err(TrySendError::Full(_)) => unreachable!("a data frame was sent"),
-            Err(TrySendError::Disconnected(_)) => Err("PowerShell input closed".into()),
+    /// Queues a frame for the console. A full queue hands the frame back to retry later.
+    pub fn send(&self, frame: Frame) -> Result<Option<Frame>, Box<dyn Error>> {
+        match (&self.terminal, frame) {
+            (Console::ConPty(console), Frame::Resize { columns, rows }) => {
+                console.resize(columns, rows)?;
+                Ok(None)
+            }
+            (_, frame) => offer(&self.input, frame),
         }
     }
 
@@ -124,13 +126,18 @@ impl Shell {
         Ok(self.child.exited()?)
     }
 
-    pub fn resize(&self, columns: u16, rows: u16) -> Result<(), Box<dyn Error>> {
-        match &self.terminal {
-            Console::ConPty(console) => console.resize(columns, rows)?,
-            #[cfg(feature = "classic-pty")]
-            Console::Classic => self.input.try_send(Frame::Resize { columns, rows })?,
-        }
-        Ok(())
+    /// The shell's exit code, once it has exited. The supervisor that hosts the shell exits with
+    /// it.
+    pub fn exit_code(&self) -> io::Result<Option<u32>> {
+        self.child.exit_code()
+    }
+}
+
+fn offer(input: &SyncSender<Frame>, frame: Frame) -> Result<Option<Frame>, Box<dyn Error>> {
+    match input.try_send(frame) {
+        Ok(()) => Ok(None),
+        Err(TrySendError::Full(frame)) => Ok(Some(frame)),
+        Err(TrySendError::Disconnected(_)) => Err("PowerShell input closed".into()),
     }
 }
 
@@ -156,7 +163,7 @@ pub fn probe(executable: &Path) -> Result<(), Box<dyn Error>> {
     if matches!(&shell.terminal, Console::Classic) && executable.file_name().is_some_and(|name| {
         name.to_string_lossy().eq_ignore_ascii_case("cmd.exe")
     }) {
-        return probe_cmd(shell);
+        return probe_cmd(shell, executable);
     }
     wait_for(&shell, b">")?;
     send(
@@ -206,7 +213,7 @@ pub fn probe(executable: &Path) -> Result<(), Box<dyn Error>> {
     send(&shell, b"Write-Output ('idle-'+'ok')\r")?;
     wait_for(&shell, b"idle-ok")?;
     println!("PASS: the terminal cleared the pending input line");
-    shell.resize(132, 43)?;
+    shell.send(Frame::Resize { columns: 132, rows: 43 })?;
     thread::sleep(Duration::from_millis(200));
     send(
         &shell,
@@ -229,11 +236,35 @@ pub fn probe(executable: &Path) -> Result<(), Box<dyn Error>> {
         thread::sleep(Duration::from_millis(100));
     }
     println!("PASS: session teardown killed a detached child process");
+    check_exit_code(&Shell::spawn(executable)?, b"exit 3\r", 3)?;
+    println!("PASS: the shell's exit code reached the session");
     Ok(())
 }
 
+/// Sends `input`, which ends the shell, and checks that the session reports `expected`.
+#[cfg(feature = "diagnostics")]
+fn check_exit_code(shell: &Shell, input: &[u8], expected: u32) -> Result<(), Box<dyn Error>> {
+    wait_for(shell, b">")?;
+    send(shell, input)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        while let Ok(Some(_)) = shell.output() {}
+        if let Some(code) = shell.exit_code()? {
+            return if code == expected {
+                Ok(())
+            } else {
+                Err(format!("exit code {code}, expected {expected}").into())
+            };
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("the shell did not exit".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[cfg(all(feature = "diagnostics", feature = "classic-pty"))]
-fn probe_cmd(shell: Shell) -> Result<(), Box<dyn Error>> {
+fn probe_cmd(shell: Shell, executable: &Path) -> Result<(), Box<dyn Error>> {
     wait_for(&shell, b">")?;
     send(&shell, b"echo classic-cmd-%CMDEXTVERSION%\r")?;
     wait_for(&shell, b"classic-cmd-2")?;
@@ -255,7 +286,7 @@ fn probe_cmd(shell: Shell) -> Result<(), Box<dyn Error>> {
     send(&shell, b"echo interrupted-%CMDEXTVERSION%\r")?;
     wait_for(&shell, b"interrupted-2")?;
     println!("PASS: Ctrl+C interrupted a native cmd.exe program");
-    shell.resize(132, 43)?;
+    shell.send(Frame::Resize { columns: 132, rows: 43 })?;
     send(&shell, b"for /L %i in (1,1,300) do @echo scroll-%i\r")?;
     let output = wait_for(&shell, b"scroll-300")?;
     if !output.windows(b"scroll-100".len()).any(|window| window == b"scroll-100") {
@@ -272,6 +303,8 @@ fn probe_cmd(shell: Shell) -> Result<(), Box<dyn Error>> {
         thread::sleep(Duration::from_millis(20));
     }
     println!("PASS: cmd.exe exited cleanly");
+    check_exit_code(&Shell::spawn(executable)?, b"exit 3\r", 3)?;
+    println!("PASS: the shell's exit code reached the session");
     Ok(())
 }
 
@@ -309,7 +342,7 @@ fn process_alive(pid: u32) -> bool {
 
 #[cfg(feature = "diagnostics")]
 fn send(shell: &Shell, input: &[u8]) -> Result<(), Box<dyn Error>> {
-    if shell.input(input.to_vec())?.is_some() {
+    if shell.send(Frame::Data(input.to_vec()))?.is_some() {
         return Err("PowerShell input queue unexpectedly full".into());
     }
     Ok(())
@@ -344,4 +377,19 @@ fn wait_for(shell: &Shell, expected: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
         String::from_utf8_lossy(&output)
     )
     .into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_queue_hands_a_resize_back_instead_of_dropping_it() {
+        let (queue, _receiver) = mpsc::sync_channel(1);
+        assert!(offer(&queue, Frame::Data(b"x".to_vec())).unwrap().is_none());
+        let resize = Frame::Resize { columns: 100, rows: 30 };
+        let Some(Frame::Resize { columns: 100, rows: 30 }) = offer(&queue, resize).unwrap() else {
+            panic!("the full queue must return the resize for a retry");
+        };
+    }
 }
